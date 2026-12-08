@@ -6,6 +6,10 @@ import os, json, time, subprocess, threading, uuid, sys, re, codecs, shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 import oauth_mcp
+try:
+    import git_ephemeral
+except Exception:
+    git_ephemeral = None
 
 try:
     import sys as _sys
@@ -473,6 +477,8 @@ GS_DEFAULT = {
     "gitlab_mirror": True,
     "auto_create_repo": True,
     "auto_register": True,
+    # 临时仓库模式：服务器上不留 .git，历史只存在 GitHub
+    "ephemeral_git": True,
 }
 GS_LOCK = threading.Lock()
 GS_EVENT = threading.Event()
@@ -550,6 +556,30 @@ def gs_save(cfg):
         finally:
             if lk is not None:
                 _funlock(lk)
+
+
+def _gs_notify(text):
+    """Git 备份失败告警：发 Telegram。配置放 /etc/ssh-mcp/notify.json ——
+    本目录是 git 仓库（会同步到 GitHub），token 不能留在仓库里。"""
+    try:
+        conf = os.environ.get("SSHMCP_NOTIFY_CONF", "/etc/ssh-mcp/notify.json")
+        if not os.path.exists(conf):
+            return
+        with open(conf, encoding="utf-8") as f:
+            nc = json.load(f)
+        tok = (nc.get("bot_token") or "").strip()
+        ids = nc.get("chat_ids") or []
+        if not tok or not ids:
+            return
+        import urllib.request as _rq
+        for cid in ids:
+            body = json.dumps({"chat_id": cid, "text": text,
+                               "disable_web_page_preview": True}).encode()
+            req = _rq.Request("https://api.telegram.org/bot%s/sendMessage" % tok,
+                              data=body, headers={"Content-Type": "application/json"})
+            _rq.urlopen(req, timeout=15).read()
+    except Exception as ex:
+        gs_log("告警发送失败: %s" % ex)
 
 
 def gs_token():
@@ -756,6 +786,40 @@ def gs_sync_stack(entry, cfg, res, message=None, force=False, dry=False):
     res["repo"] = full
     stage = os.path.join(GS_STACK_ROOT, name)
     os.makedirs(stage, exist_ok=True)
+    # 临时仓库模式：暂存目录也不留 .git
+    _eph = bool(cfg.get("ephemeral_git")) and git_ephemeral is not None \
+        and not os.path.exists(os.path.join(stage, ".git"))
+    if _eph:
+        ex = _stack_excludes(cfg, entry)
+        copied = []
+        for m in (entry.get("members") or []):
+            src = (m.get("path") or "").rstrip("/")
+            dest = (m.get("dest") or os.path.basename(src)).strip("/")
+            if not src or not os.path.isdir(src):
+                res.setdefault("missing_members", []).append(src or "?")
+                continue
+            target = os.path.join(stage, dest)
+            os.makedirs(target, exist_ok=True)
+            c, o, e = gs_run("rsync -a --delete %s %s/ %s/" % (" ".join(ex), shell_quote(src),
+                                                              shell_quote(target)), timeout=1800)
+            if c != 0:
+                res.update({"ok": False, "error": "rsync %s 失败: %s" % (dest, (e or o)[:200])})
+                return res
+            copied.append(dest)
+        res["members"] = copied
+        _doc = _put_doc(entry, stage, prefer_readme=True)
+        if _doc:
+            res["doc"] = _doc
+        er = git_ephemeral.eg_sync(stage, full, entry, cfg, name,
+                                   message=message, force=force, dry=dry)
+        for k, v in er.items():
+            if k != "ok":
+                res[k] = v
+        res["ok"] = bool(er.get("ok"))
+        if not res["ok"]:
+            res["error"] = er.get("error")
+        res["url"] = "https://github.com/" + full
+        return res
     if not os.path.exists(os.path.join(stage, ".git")):
         c, o, e = gs_run("git init -q -b %s %s" % (branch, shell_quote(stage)), timeout=120)
         if c != 0:
@@ -814,7 +878,9 @@ def gs_sync_stack(entry, cfg, res, message=None, force=False, dry=False):
     pushcmd = "push -u origin %s%s" % (branch, " --force" if (force or entry.get("force")) else "")
     c, o, e = gs_git(stage, pushcmd, timeout=300)
     if c != 0:
-        c2, o2, e2 = gs_git(stage, "pull --rebase --autostash origin %s" % branch, timeout=180)
+        c2, o2, e2 = gs_git(stage, "fetch origin %s" % branch, timeout=180)
+        if c2 == 0:
+            c2, o2, e2 = gs_git(stage, "merge -s ours --no-edit --allow-unrelated-histories -m autosync-merge origin/%s" % branch, timeout=180)
         if c2 == 0:
             c, o, e = gs_git(stage, pushcmd, timeout=300)
         if c != 0:
@@ -838,7 +904,10 @@ def gs_sync_project(entry, message=None, force=False, dry=False):
         res.update({"ok": False, "error": "目录不存在"})
         return res
     branch = (entry.get("branch") or cfg.get("branch") or "main").strip()
-    if not os.path.exists(os.path.join(path, ".git")):
+    # 临时仓库模式：项目目录下不留 .git，历史只在 GitHub
+    _eph = bool(cfg.get("ephemeral_git")) and git_ephemeral is not None \
+        and not os.path.exists(os.path.join(path, ".git"))
+    if not _eph and not os.path.exists(os.path.join(path, ".git")):
         c, o, e = gs_git(path, "init -q -b %s" % branch)
         if c != 0:
             gs_git(path, "init -q")
@@ -850,6 +919,22 @@ def gs_sync_project(entry, message=None, force=False, dry=False):
     res["repo"] = full
     if entry.pop("_new_repo", None):
         res["repo_created"] = True
+    if _eph:
+        if gs_write_gitignore(path, entry, cfg):
+            res["gitignore_updated"] = True
+        _doc = _put_doc(entry, path)
+        if _doc:
+            res["doc"] = _doc
+        er = git_ephemeral.eg_sync(path, full, entry, cfg, name,
+                                   message=message, force=force, dry=dry)
+        for k, v in er.items():
+            if k != "ok":
+                res[k] = v
+        res["ok"] = bool(er.get("ok"))
+        if not res["ok"]:
+            res["error"] = er.get("error")
+        res["url"] = "https://github.com/" + full
+        return res
     gs_git(path, "config user.name %s" % shell_quote(cfg.get("user_name") or "server-autobackup"))
     gs_git(path, "config user.email %s" % shell_quote(cfg.get("user_email") or "autobackup@local"))
     gs_git(path, "remote remove origin")
@@ -941,7 +1026,11 @@ def gs_sync_project(entry, message=None, force=False, dry=False):
             res["pushed"] = True
         res["ok"] = True
     else:
-        c2, o2, e2 = gs_git(path, "pull --rebase --autostash origin %s" % branch, timeout=180)
+        # 2026-12-04：不用 pull --rebase（冲突时被超时强杀会留下半截 rebase / 游离 HEAD，
+        # 之前 20 多个仓库就是这么卡死的）。远端分叉时并历史、内容以本地现网为准再重推。
+        c2, o2, e2 = gs_git(path, "fetch origin %s" % branch, timeout=180)
+        if c2 == 0:
+            c2, o2, e2 = gs_git(path, "merge -s ours --no-edit --allow-unrelated-histories -m autosync-merge origin/%s" % branch, timeout=180)
         if c2 == 0:
             c3, o3, e3 = gs_git(path, pushcmd, timeout=180)
             if c3 == 0:
@@ -1083,16 +1172,30 @@ def _gs_sync_all_inner(only=None, message=None, force=False, autoscan=True, dry=
             if not dry:
                 if r.get("ok"):
                     if e.get("fail_count") or e.get("next_try") or e.get("last_error"):
+                        _prev = int(e.get("fail_count") or 0)
                         e.pop("fail_count", None)
                         e.pop("next_try", None)
                         e.pop("last_error", None)
                         gs_save(cfg)
+                        if _prev >= 3:
+                            _gs_notify("✅ Git 备份已恢复\n项目：%s\n仓库：%s"
+                                       % (e.get("name"), e.get("repo") or "-"))
                 else:
                     e["fail_count"] = int(e.get("fail_count") or 0) + 1
                     e["last_error"] = str(r.get("error") or "")[:200]
                     if e["fail_count"] >= 3:
                         e["next_try"] = int(time.time()) + 6 * 3600
                     gs_save(cfg)
+                    # 连续失败告警：3 / 6 / 12 次各推一条，之后每 24 次一条，
+                    # 既不会静默断链，也不会在退避期里刷屏。
+                    _fc = int(e.get("fail_count") or 0)
+                    if _fc >= 3 and (_fc in (3, 6, 12) or _fc % 24 == 0):
+                        _gs_notify(
+                            "⚠️ Git 备份连续失败 %d 次\n"
+                            "项目：%s\n仓库：%s\n错误：%s\n"
+                            "已进入 6 小时退避，修好后会自动恢复。"
+                            % (_fc, e.get("name"), e.get("repo") or "-",
+                               (e.get("last_error") or "-")[:300]))
         except Exception:
             pass
         if r.get("repo_created"):
@@ -1114,6 +1217,18 @@ def gs_project_status(e):
         return st
     if not os.path.exists(os.path.join(path, ".git")):
         st["git"] = False
+        try:
+            _c = gs_load()
+            if _c.get("ephemeral_git") and e.get("repo"):
+                st["ephemeral"] = True
+                _r = gs_api("GET", "/repos/%s/commits?per_page=1" % e["repo"])
+                if _r.get("ok") and _r.get("data"):
+                    _d = _r["data"][0]
+                    st["head"] = _d.get("sha", "")[:7]
+                    st["head_msg"] = ((_d.get("commit") or {}).get("message") or "").splitlines()[0][:80]
+                    st["head_date"] = ((_d.get("commit") or {}).get("author") or {}).get("date")
+        except Exception:
+            pass
         return st
     st["git"] = True
     st["branch"] = gs_git(path, "branch --show-current")[1].strip()
@@ -1297,7 +1412,7 @@ def t_git_status(a):
 def t_secrets_backup(a):
     if bj is None:
         return {"ok": False, "error": "backup_jobs 模块未加载"}
-    return bj.secrets_backup(retention=int(a.get("retention") or 21),
+    return bj.secrets_backup(retention=int(a.get("retention") or 3),
                             dry=bool(a.get("dry_run")), force=bool(a.get("force")),
                             min_interval_hours=float(a.get("min_interval_hours") or 20))
 

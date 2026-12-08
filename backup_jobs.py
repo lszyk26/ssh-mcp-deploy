@@ -5,7 +5,7 @@
 2) snapshot_release() 源码 + 加密包的快照发布（Release + assets）→ 私有仓 lszyk26/server-snapshots
 3) status()           查看两个备份库的状态
 """
-import os, json, time, glob, shlex, base64, sqlite3, shutil, subprocess, tempfile
+import os, json, time, glob, shlex, base64, sqlite3, shutil, subprocess, tempfile, hashlib
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
@@ -120,6 +120,230 @@ def git(path, args, timeout=900):
     return run("git -c safe.directory=* -C %s %s" % (shlex.quote(path), args), timeout=timeout)
 
 
+# ---------------------------------------------------------------- 关键数据全量收集
+NOISE_PARTS = ("/node_modules/", "/vendor/", "/.git/", "/__pycache__/", "/site-packages/",
+               "/dist-packages/", "/android-sdk/", "/cargo/", "/.cargo/", "/.cache/",
+               "/.npm/", "/go/pkg/", "/.venv/", "/venv/", "/flutter/", "/.nuget/",
+               "/.gradle/", "/.rustup/", "/.pyenv/", "/.nvm/", "/chrome-profile/",
+               "/GPUCache/", "/nssdb/", "/.trash-", "/Default/", "/.local/share/",
+               "/.config/", "/.pki/", "/cache2/", "/Singleton", "/Crashpad/")
+SKIP_PARTS = ("/var/lib/docker/", "/var/lib/containerd/", "/var/lib/apt/", "/var/lib/dpkg/",
+              "/var/cache/", "/proc/", "/sys/", "/dev/", "/usr/", "/snap/", "/tmp/",
+              "/var/lib/systemd/", "/var/lib/command-not-found/", "/var/lib/fail2ban/",
+              "/var/lib/php/", "/var/lib/PackageKit/", "/var/lib/mysql/", "/var/lib/postgresql/", "/var/log/")
+DB_EXTS = (".db", ".sqlite", ".sqlite3", ".db3", ".realm")
+CONF_NAMES = {"env", ".env", "config.json", "config.php", "config.yaml", "config.yml",
+              "config.toml", "config.ini", "app.php", "credentials.json",
+              "service-account.json", ".secrets_key", "gh_token", "gitlab_token",
+              "id_rsa", "id_ed25519", "authorized_keys", "known_hosts"}
+EXTRA_DIRS = ["/opt/workbuddy2api-hub/accounts", "/root/workbuddy2api/runtime/wb2api",
+              "/opt/wbbot/sandbox/keys", "/srv/flarum/public/assets/avatars"]
+EXTRA_FILES = ["/srv/flarum/config.php", "/srv/flarum/composer.json", "/srv/flarum/site.php",
+               "/etc/mysql/my.cnf", "/root/.ssh/config", "/root/.gitconfig"]
+EXTRA_GLOBS = ["/etc/mysql/conf.d/*.cnf", "/etc/mysql/mariadb.conf.d/*.cnf",
+               "/var/spool/cron/crontabs/*", "/etc/nginx/sites-available/*"]
+CONF_GLOBS = [
+    "/opt/*/data/env", "/opt/*/data/*.env", "/opt/*/data/.env", "/opt/*/server/data/env",
+    "/opt/*/server/.env", "/opt/*/.env", "/opt/*/*.env", "/opt/*/.ai.env",
+    "/opt/*/token", "/opt/*/app_token.txt", "/opt/*/accounts/*.json",
+    "/opt/*/state/accounts/*.json", "/opt/*/conf/*.json",
+    "/opt/ssh-mcp/git_sync.json", "/opt/ssh-mcp/.secrets_key", "/opt/ssh-mcp/oauth_state.json",
+    "/opt/gh-mcp/gh_token", "/opt/gh-mcp/.env", "/opt/gh-web/.env", "/opt/cf2dns/.env",
+    "/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*",
+    "/etc/nginx/.ghweb.htpasswd", "/etc/systemd/system/*.service", "/etc/systemd/system/*.timer",
+    "/etc/php/*/fpm/pool.d/*.conf", "/etc/*/env", "/etc/*/fwd.env", "/etc/zsapi/app.php",
+    "/etc/letsencrypt/renewal/*.conf", "/root/.ssh/authorized_keys", "/etc/crontab",
+]
+
+
+def _skip_path(p):
+    for s in NOISE_PARTS + SKIP_PARTS:
+        if s in p:
+            return True
+    return False
+
+
+def _copy_db(src, tgt):
+    """SQLite 用 backup API 取一致性快照；非 SQLite 直接复制。"""
+    try:
+        with open(src, "rb") as f:
+            head = f.read(16)
+    except Exception:
+        return False
+    os.makedirs(os.path.dirname(tgt), exist_ok=True)
+    if head.startswith(b"SQLite format 3"):
+        try:
+            con = sqlite3.connect("file:" + src + "?mode=ro", uri=True, timeout=60)
+            try:
+                out = sqlite3.connect(tgt)
+                try:
+                    con.backup(out)
+                    if out.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                        raise RuntimeError("quick_check failed")
+                finally:
+                    out.close()
+            finally:
+                con.close()
+            return True
+        except Exception:
+            try:
+                os.remove(tgt)
+            except Exception:
+                pass
+    try:
+        shutil.copy2(src, tgt)
+        return True
+    except Exception:
+        return False
+
+
+def _collect_extra(root, skip=None):
+    """收集：所有 sqlite 库、MySQL 全库 dump、全部 env/config/证书/凭据。"""
+    added = []
+    skip = skip or set()
+
+    def put(src, rel=None):
+        rel = rel or src.lstrip("/")
+        tgt = os.path.join(root, "_system", rel)
+        os.makedirs(os.path.dirname(tgt), exist_ok=True)
+        if _copy_db(src, tgt):
+            added.append(rel)
+
+    # 1) 所有 SQLite 数据库（/opt /srv /var/lib，跳过噪音目录）
+    seen = set()
+    for base in ("/opt", "/srv", "/var/lib"):
+        if not os.path.isdir(base):
+            continue
+        for dp, dns, fns in os.walk(base):
+            dns[:] = [d for d in dns if not _skip_path(os.path.join(dp, d) + "/")]
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                if _skip_path(fp) or fp in seen or fp in skip:
+                    continue
+                if not fn.lower().endswith(DB_EXTS) or "*" in fn or "?" in fn or fn.lower() == "cache.db":
+                    continue
+                try:
+                    if os.path.getsize(fp) > 400 * 1048576:
+                        continue
+                except Exception:
+                    continue
+                seen.add(fp)
+                put(fp)
+
+    # 2) MySQL / MariaDB 全库逻辑备份
+    dd = os.path.join(root, "_system", "dbdumps")
+    os.makedirs(dd, exist_ok=True)
+    c, o, e = run("mysql -N -B -e 'show databases'")
+    dbs = [x.strip() for x in (o or "").splitlines() if x.strip()]
+    dbs = [d for d in dbs if d not in ("information_schema", "performance_schema", "sys")]
+    for d in dbs:
+        gz = os.path.join(dd, "%s.sql.gz" % d)
+        cmd = ("mysqldump --single-transaction --quick --routines --events --triggers "
+               "--default-character-set=utf8mb4 --databases %s | gzip -6 > %s"
+               % (shlex.quote(d), shlex.quote(gz)))
+        c, o, e = run(cmd, timeout=1800)
+        if c == 0 and os.path.getsize(gz) > 0:
+            added.append("_system/dbdumps/%s.sql.gz" % d)
+        else:
+            try:
+                os.remove(gz)
+            except Exception:
+                pass
+
+    # 3) env / 配置 / 凭据 / nginx / systemd / 证书
+    cands = []
+    for pat in CONF_GLOBS:
+        cands += glob.glob(pat)
+    for base in ("/opt", "/srv"):
+        if not os.path.isdir(base):
+            continue
+        for dp, dns, fns in os.walk(base):
+            depth = dp.count("/") - base.count("/")
+            if depth > 3:
+                dns[:] = []
+                continue
+            dns[:] = [d for d in dns if not _skip_path(os.path.join(dp, d) + "/")]
+            for fn in fns:
+                if fn in CONF_NAMES or fn.endswith(".env"):
+                    cands.append(os.path.join(dp, fn))
+    for src in sorted(set(cands)):
+        try:
+            if not os.path.isfile(src) or os.path.islink(src):
+                continue
+            if os.path.getsize(src) > 4 * 1048576:
+                continue
+        except Exception:
+            continue
+        if _skip_path(src):
+            continue
+        put(src)
+
+    # 3b) 容器挂载的业务目录（账号池 / 运行时凭据 / 论坛上传文件）
+    for d in EXTRA_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for dp, dns, fns in os.walk(d):
+            dns[:] = [x for x in dns if not _skip_path(os.path.join(dp, x) + "/")]
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                if _skip_path(fp) or fp in skip or os.path.islink(fp):
+                    continue
+                try:
+                    if os.path.getsize(fp) > 50 * 1048576:
+                        continue
+                except Exception:
+                    continue
+                put(fp)
+    for pat in EXTRA_FILES + EXTRA_GLOBS:
+        for src in glob.glob(pat):
+            if os.path.isfile(src) and not os.path.islink(src) and src not in skip:
+                put(src)
+
+    # 4) 证书目录本体（archive/accounts，体积小但重建证书链必需）
+    if os.path.isdir("/etc/letsencrypt/archive"):
+        c, o, e = run("tar -czf %s -C /etc/letsencrypt archive accounts 2>/dev/null"
+                      % shlex.quote(os.path.join(root, "_system", "letsencrypt-archive.tar.gz")))
+        if c == 0:
+            added.append("_system/letsencrypt-archive.tar.gz")
+
+    # 5) 清单 + 还原说明
+    man = []
+    for dp, dns, fns in os.walk(root):
+        for fn in fns:
+            fp = os.path.join(dp, fn)
+            rel = os.path.relpath(fp, root)
+            if rel in ("_manifest.json", "RESTORE.md"):
+                continue
+            h = hashlib.sha256()
+            try:
+                with open(fp, "rb") as f:
+                    for chunk in iter(lambda: f.read(1048576), b""):
+                        h.update(chunk)
+                man.append({"path": rel, "size": os.path.getsize(fp), "sha256": h.hexdigest()})
+            except Exception:
+                pass
+    with open(os.path.join(root, "_manifest.json"), "w", encoding="utf-8") as f:
+        json.dump({"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                   "host": os.uname().nodename, "count": len(man), "files": man},
+                  f, ensure_ascii=False, indent=1)
+    with open(os.path.join(root, "RESTORE.md"), "w", encoding="utf-8") as f:
+        f.write(NL.join([
+            "# 还原说明", "",
+            "解密：", "",
+            "```",
+            "openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \\",
+            "  -in srv-YYYYMMDD-HHMM.tar.gz.enc -out srv.tar.gz \\",
+            "  -pass file:.secrets_key",
+            "tar -xzf srv.tar.gz",
+            "```", "",
+            "- `_system/dbdumps/*.sql.gz`：MySQL 全库逻辑备份，`zcat x.sql.gz | mysql` 还原",
+            "- `_system/opt/...`、`_system/etc/...`：按原路径放回",
+            "- `_manifest.json`：每个文件的 sha256，可校验完整性",
+            "- 加密口令在 `/opt/ssh-mcp/.secrets_key`（另存一份离线副本）",
+        ]) + NL)
+    return added
+
+
 def github_git(args, cwd=None, timeout=900):
     # Pass the GitHub token via process environment, not URL or git config.
     tok = token()
@@ -183,9 +407,28 @@ def secrets_readme(extra=None):
         "仓库是私有的，但即使泄露也无法直接读取：需要解密口令。",
         "",
         "## 内容",
-        "- `vault/srv-<时间戳>.tar.gz.enc`：加密包，内含：",
-        "  - 各项目 `data/` 下的 `env*`（环境变量/密钥）、`*.db` / `*.sqlite*`（数据库快照，用 SQLite backup 接口导出一致性副本）",
-        "  - `_system/`：`/etc/zsapi/app.php`、nginx 配置、systemd 服务单元、同步登记表",
+        "- `vault/srv-<时间戳>.tar.gz.enc`：加密包（约 18 MB，500+ 文件），内含：",
+        "",
+        "**1. 全部数据库**",
+        "  - 所有 SQLite / sqlite3 库（wb2.db、zsapi、memory-hub、tmpmail、zxmail、gptreg、wbbot2、video-site、lightdisk、ai-work …），",
+        "    统一用 SQLite backup 接口导出，含 WAL 中未落盘的数据，并做 quick_check 完整性校验",
+        "  - `_system/dbdumps/*.sql.gz`：MySQL/MariaDB 全库逻辑备份（xhsp / flarum / paygate / mysql 授权表）",
+        "",
+        "**2. 全部凭据与环境变量**",
+        "  - 各项目 `data/env`、`.env`、`config.json`、`config.php`、`app.php`、`overrides.json`",
+        "  - `/etc/{tmpmail,zxmail,zsapi,gptfarm,paygate,cardforge}/env`、`/opt/cf2dns/.env`、`/opt/gh-web/.env`",
+        "  - `/opt/gh-mcp/gh_token`、`/opt/ssh-mcp/.secrets_key`、`/opt/ssh-mcp/git_sync.json`（项目同步登记表）",
+        "  - 容器挂载的账号池与运行时凭据：`workbuddy2api-hub/accounts/*.json`、`workbuddy2api/runtime/wb2api/{auths,data,keys}`",
+        "",
+        "**3. 系统与站点配置**",
+        "  - `/etc/nginx/nginx.conf`、`conf.d/*.conf`（55 个站点）、`sites-available/*`、`.ghweb.htpasswd`",
+        "  - `/etc/systemd/system/*.service|*.timer`（129 个服务单元）、`/etc/php/*/fpm/pool.d/*`",
+        "  - `/etc/letsencrypt/renewal/*.conf` + `_system/letsencrypt-archive.tar.gz`（证书本体）、`/etc/mysql/*`、crontab",
+        "  - Flarum：`/srv/flarum/config.php` + 用户头像",
+        "",
+        "**4. 校验清单**",
+        "  - `_manifest.json`：每个文件的 size + sha256，可逐项校验",
+        "  - `RESTORE.md`：解密与还原步骤",
         "",
         "## 解密方法",
         "",
@@ -228,6 +471,7 @@ def _secrets_backup_github(retention=21, dry=False, include_system=True, note=No
     root = os.path.join(tmp, "server-secrets")
     os.makedirs(root)
     try:
+        have = set()
         for e in load_projects():
             p = e.get("path")
             nm = e.get("name") or os.path.basename(p.rstrip("/"))
@@ -254,6 +498,7 @@ def _secrets_backup_github(retention=21, dry=False, include_system=True, note=No
                         shutil.copy2(fp, tgt)
                     except Exception:
                         continue
+                have.add(fp)
                 res["files"].append("%s/data/%s" % (nm, f))
         # Additional application databases outside registered project data/ roots.
         extra_databases = [
@@ -279,6 +524,7 @@ def _secrets_backup_github(retention=21, dry=False, include_system=True, note=No
             finally:
                 con.close()
             res["files"].append(src.lstrip("/"))
+        res["files"] += _collect_extra(root, skip=have)
         if include_system:
             for pat in SYS_ITEMS:
                 for src in glob.glob(pat):
@@ -292,6 +538,9 @@ def _secrets_backup_github(retention=21, dry=False, include_system=True, note=No
                         res["files"].append(rel)
                     except Exception:
                         pass
+        res["file_count"] = len(res["files"])
+        if len(res["files"]) > 60:
+            res["files"] = res["files"][:60] + ["…共 %d 项，完整清单见包内 _manifest.json" % res["file_count"]]
         ts = time.strftime("%Y%m%d-%H%M")
         tar_path = os.path.join(tmp, "secrets-%s.tar.gz" % ts)
         c, o, err = run("tar -czf %s -C %s server-secrets" % (shlex.quote(tar_path), shlex.quote(tmp)))
@@ -310,7 +559,7 @@ def _secrets_backup_github(retention=21, dry=False, include_system=True, note=No
         res["_enc"] = enc_path
         res["archive"] = enc_name
         res["size_kb"] = round(os.path.getsize(enc_path) / 1024.0, 1)
-        res["file_count"] = len(res["files"])
+        res["file_count"] = res.get("file_count") or len(res["files"])
         if dry:
             res["ok"] = True
             res["dry_run"] = True
@@ -353,12 +602,21 @@ def _secrets_backup_github(retention=21, dry=False, include_system=True, note=No
                 os.remove(os.path.join(dst_dir, x))
                 removed.append(x)
         res["removed"] = removed
+        msg = "secrets backup %s (%d files)" % (ts, res.get("file_count") or len(res["files"]))
+        # 单提交历史：每次用孤儿分支重建再强推。仓库里只留最近 N 个包，
+        # 不会被"每天一个 18MB 全量包"的历史撑爆（否则一个月就 500MB+）。
+        br = "squash-%s" % ts
+        git(repo_dir, "checkout -q --orphan " + shlex.quote(br))
         git(repo_dir, "add -f -A")  # 强制添加：这些文件本来就在各类 .gitignore 里
-        c, o, err = git(repo_dir, "commit -q -m " + shlex.quote(
-            "secrets backup %s (%d files)" % (ts, len(res["files"]))))
-        if c != 0 and "nothing to commit" not in (o + err):
+        c, o, err = git(repo_dir, "commit -q -m " + shlex.quote(msg))
+        if c != 0:
             res["commit_note"] = (err or o)[:200]
-        c, o, err = github_git(["push", "-u", "origin", "main"], cwd=repo_dir, timeout=900)
+        c, o, err = github_git(["push", "-f", "-u", "origin", "HEAD:main"], cwd=repo_dir, timeout=900)
+        if c == 0:
+            git(repo_dir, "branch -q -D main")
+            git(repo_dir, "branch -q -m main")
+            git(repo_dir, "branch -q --set-upstream-to=origin/main main")
+            res["history"] = "squashed"
         if c != 0:
             res["error"] = "push failed: " + (err or o)[:300]
             return res
@@ -554,7 +812,7 @@ def _gl_latest_age():
     except Exception:
         return None
 
-def secrets_backup(retention=21, dry=False, include_system=True, note=None, force=False, min_interval_hours=20, write_readme=True, remotes=("github", "gitlab")):
+def secrets_backup(retention=3, dry=False, include_system=True, note=None, force=False, min_interval_hours=20, write_readme=True, remotes=("github", "gitlab")):
     """双目的地：先本机采集+加密一次，再分别推到 GitHub 与 GitLab"""
     want_gh = "github" in remotes
     want_gl = "gitlab" in remotes

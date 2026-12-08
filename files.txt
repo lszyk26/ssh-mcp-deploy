@@ -1,6 +1,7 @@
 # ssh-mcp 部署文件清单（install.sh 按此逐行拉取，改清单即改部署内容）
 mcp_server.py
 oauth_mcp.py
+git_ephemeral.py
 backup_jobs.py
 backup_gitlab.py
 extra_tools.py

@@ -189,7 +189,9 @@ EOF
   systemctl restart "$UNIT"
   ok "服务已启动：$UNIT"
 else
-  nohup python3 "$PREFIX/mcp_server.py" >>"$LOG_FILE" 2>&1 &
+  # 注意：必须把 PORT/TOKEN 通过环境变量传给进程，否则会退回默认 127.0.0.1:9090
+  SSHMCP_HOST="$BIND" SSHMCP_PORT="$PORT" SSHMCP_TOKEN="$TOKEN_ARG" SSHMCP_OAUTH_ADVERTISE=1 \
+    PYTHONUNBUFFERED=1 nohup python3 "$PREFIX/mcp_server.py" >>"$LOG_FILE" 2>&1 &
   ok "已后台启动（无 systemd 模式，pid=$!）"
 fi
 
